@@ -7,7 +7,10 @@ terraform {
     }
   }
 }
-provider "azurerm" { features {} }
+
+provider "azurerm" {
+  features {}
+}
 
 resource "azurerm_resource_group" "rg" {
   name     = var.resource_group
@@ -43,3 +46,4 @@ resource "azurerm_windows_web_app" "app" {
     NEW_RELIC_LOG                         = "stdout"
   }
 }
+
