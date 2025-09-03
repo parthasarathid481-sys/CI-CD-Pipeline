@@ -1,6 +1,6 @@
 variable "location" {
   type    = string
-  default = "eastasia"
+  default = "eastasia"   # ✅ match existing resources
 }
 
 variable "resource_group" {
