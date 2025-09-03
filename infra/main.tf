@@ -1,10 +1,19 @@
 terraform {
   required_version = ">= 1.6.0"
+
   required_providers {
     azurerm = {
       source  = "hashicorp/azurerm"
       version = "~> 3.116"
     }
+  }
+
+  # ✅ Remote backend for state storage
+  backend "azurerm" {
+    resource_group_name   = "rg-terraform-state"     # RG where your storage account lives
+    storage_account_name  = "yourstorageacctname"    # must be globally unique
+    container_name        = "tfstate"                # blob container for state
+    key                   = "sampleapi.tfstate"      # the file name of state blob
   }
 }
 
@@ -46,4 +55,5 @@ resource "azurerm_windows_web_app" "app" {
     NEW_RELIC_LOG                         = "stdout"
   }
 }
+
 
