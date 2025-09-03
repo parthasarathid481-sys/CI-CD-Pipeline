@@ -10,10 +10,10 @@ terraform {
 
   # ✅ Remote backend for state storage
   backend "azurerm" {
-    resource_group_name   = "rg-terraform-state"     # RG where your storage account lives
-    storage_account_name  = "yourstorageacctname"    # must be globally unique
-    container_name        = "tfstate"                # blob container for state
-    key                   = "sampleapi.tfstate"      # the file name of state blob
+    resource_group_name   = "rg-terraform-state"
+    storage_account_name  = "yourstorageacctname"  # replace with your actual storage account
+    container_name        = "tfstate"
+    key                   = "sampleapi.tfstate"
   }
 }
 
@@ -21,11 +21,13 @@ provider "azurerm" {
   features {}
 }
 
+# Resource Group
 resource "azurerm_resource_group" "rg" {
   name     = var.resource_group
   location = var.location
 }
 
+# App Service Plan
 resource "azurerm_service_plan" "plan" {
   name                = var.app_service_plan
   resource_group_name = azurerm_resource_group.rg.name
@@ -34,6 +36,7 @@ resource "azurerm_service_plan" "plan" {
   sku_name            = "B1"
 }
 
+# Web App
 resource "azurerm_windows_web_app" "app" {
   name                = var.webapp_name
   resource_group_name = azurerm_resource_group.rg.name
