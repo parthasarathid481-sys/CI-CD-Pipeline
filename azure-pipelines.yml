@@ -1,0 +1,216 @@
+trigger:
+  - main
+
+pr: none
+
+pool:
+  name: mybestPool
+
+variables:
+  - name: newrelic_license
+    value: $(NEWRELIC_LICENSE_KEY)
+
+stages:
+# --------------------------
+# Stage 1: Build App
+# --------------------------
+- stage: Build
+  displayName: "Build and Publish Artifact"
+  jobs:
+    - job: Build
+      displayName: Build
+      steps:
+        - task: UseDotNet@2
+          displayName: "Use .NET SDK"
+          inputs:
+            packageType: 'sdk'
+            version: '8.x'
+
+        - script: dotnet restore src/SampleApi/SampleApi.csproj
+          displayName: "Restore NuGet packages"
+
+        - script: dotnet build src/SampleApi/SampleApi.csproj --configuration Release --no-restore
+          displayName: "Build the project"
+
+        - script: dotnet publish src/SampleApi/SampleApi.csproj -c Release -o $(Build.ArtifactStagingDirectory)
+          displayName: "Publish app"
+
+        - publish: $(Build.ArtifactStagingDirectory)
+          artifact: drop
+          displayName: "Publish artifact"
+
+# --------------------------
+# Stage 2: Terraform Infra
+# --------------------------
+- stage: Terraform
+  displayName: "Terraform Deployment"
+  dependsOn: Build
+  jobs:
+    - job: Terraform
+      displayName: Terraform
+      steps:
+        - checkout: self
+
+        - script: terraform -version
+          displayName: "Check Terraform version"
+
+        - script: |
+            cd infra
+            terraform init -input=false
+          displayName: "Terraform Init"
+
+        - powershell: |
+            cd infra
+
+            function Safe-Import($name, $cmd, $tfres) {
+              try {
+                $id = Invoke-Expression $cmd 2>$null
+                if ($id) {
+                  Write-Output "Importing existing $name..."
+                  terraform import $tfres $id
+                  if ($LASTEXITCODE -ne 0) {
+                    Write-Output "$name import returned non-zero exit. Continuing..."
+                  }
+                } else {
+                  Write-Output "$name not found, skipping import."
+                }
+              }
+              catch {
+                Write-Output "⚠️ Failed to import $name. Continuing..."
+              }
+            }
+
+            Safe-Import "Resource Group" "az group show --name rg-sampleapi --query id -o tsv" "azurerm_resource_group.rg"
+            Safe-Import "App Service Plan" "az appservice plan show --name asp-sampleapi --resource-group rg-sampleapi --query id -o tsv" "azurerm_service_plan.plan"
+            Safe-Import "Web App" "az webapp show --name web-sampleapi-12345 --resource-group rg-sampleapi --query id -o tsv" "azurerm_windows_web_app.app"
+
+            exit 0
+          displayName: "Terraform Auto-Import Existing Resources"
+          failOnStderr: false
+          continueOnError: true
+
+        - script: |
+            cd infra
+            terraform plan -out=tfplan -var newrelic_license="$(newrelic_license)"
+          displayName: "Terraform Plan"
+
+        - script: |
+            cd infra
+            terraform apply -auto-approve tfplan
+          displayName: "Terraform Apply"
+
+        - script: |
+            cd infra
+            terraform output -raw webapp_url || true
+          displayName: "Show Web App URL"
+
+# --------------------------
+# Stage 3: Deploy to Web App
+# --------------------------
+- stage: Deploy
+  displayName: "Deploy App to Azure Web App"
+  dependsOn:
+    - Build
+    - Terraform
+  jobs:
+    - deployment: DeployWebApp
+      displayName: "Deploy to Azure Web App (production)"
+      environment: "production"
+      strategy:
+        runOnce:
+          deploy:
+            steps:
+              - download: current
+                artifact: drop
+
+              - task: AzureWebApp@1
+                displayName: "Deploy artifact to Azure Web App"
+                inputs:
+                  azureSubscription: "my-azure-connection"
+                  appName: "web-sampleapi-12345"
+                  package: "$(Pipeline.Workspace)/drop"
+
+              # Inject New Relic env vars
+              - task: AzureCLI@2
+                displayName: "Configure New Relic app settings"
+                inputs:
+                  azureSubscription: "my-azure-connection"
+                  scriptType: ps
+                  scriptLocation: inlineScript
+                  inlineScript: |
+                    Write-Host "Configuring New Relic settings..."
+                    az webapp config appsettings set `
+                      --resource-group rg-sampleapi `
+                      --name web-sampleapi-12345 `
+                      --settings NEW_RELIC_LICENSE_KEY=$(newrelic_license) `
+                                NEW_RELIC_APP_NAME=SampleApi `
+                                NEW_RELIC_DISTRIBUTED_TRACING_ENABLED=true `
+                                NEW_RELIC_LOG=stdout
+                    az webapp restart `
+                      --resource-group rg-sampleapi `
+                      --name web-sampleapi-12345
+
+# --------------------------
+# Stage 4: Load Test + Alert
+# --------------------------
+- stage: LoadTest
+  displayName: "Generate Load and Trigger Alert"
+  dependsOn: Deploy
+  jobs:
+    - job: LoadAndAlert
+      displayName: "Load Test + New Relic Alert Trigger"
+      steps:
+        - checkout: self
+
+        # Enable SIMULATE_ERRORS
+        - task: AzureCLI@2
+          displayName: "Enable SIMULATE_ERRORS app setting"
+          inputs:
+            azureSubscription: "my-azure-connection"
+            scriptType: ps
+            scriptLocation: inlineScript
+            inlineScript: |
+              Write-Host "Enabling SIMULATE_ERRORS=true on web-sampleapi-12345..."
+              az webapp config appsettings set `
+                --resource-group rg-sampleapi `
+                --name web-sampleapi-12345 `
+                --settings SIMULATE_ERRORS=true
+              az webapp restart `
+                --resource-group rg-sampleapi `
+                --name web-sampleapi-12345
+
+        # Generate failing traffic to trigger alert
+        - powershell: |
+            $failUri = "https://web-sampleapi-12345.azurewebsites.net/api/health/fail"
+            $requestsPerMinute = 40
+            $interval = 60 / $requestsPerMinute
+            $durationMinutes = 6
+            $endTime = (Get-Date).AddMinutes($durationMinutes)
+
+            Write-Host "🚨 Starting failure load test on $failUri ..."
+            while ((Get-Date) -lt $endTime) {
+              try {
+                Invoke-WebRequest -Uri $failUri -UseBasicParsing | Out-Null
+                Write-Host "Failure request sent at $(Get-Date -Format 'HH:mm:ss')"
+              } catch {
+                Write-Host "Expected failure: $($_.Exception.Message)"
+              }
+              Start-Sleep -Seconds $interval
+            }
+            Write-Host "✅ Load test completed after $durationMinutes minutes."
+          displayName: "Generate failure load (>30% error rate)"
+
+        # Disable SIMULATE_ERRORS
+        - task: AzureCLI@2
+          displayName: "Disable SIMULATE_ERRORS app setting"
+          inputs:
+            azureSubscription: "my-azure-connection"
+            scriptType: ps
+            scriptLocation: inlineScript
+            inlineScript: |
+              Write-Host "Disabling SIMULATE_ERRORS..."
+              az webapp config appsettings set `
+                --resource-group rg-sampleapi `
+                --name web-sampleapi-12345 `
+                --settings SIMULATE_ERRORS=
+          continueOnError: true
